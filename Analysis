@@ -1,0 +1,597 @@
+# 0. Setup and input file
+packages <- c("arrow", "lavaan", "Matrix", "tidyselect")
+missing_packages <- packages[!vapply(packages, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing_packages)) stop("Install required packages: ", paste(missing_packages, collapse = ", "))
+
+options(scipen = 999)
+
+args <- commandArgs(trailingOnly = TRUE)
+if (length(args) >= 1L) {
+  INPUT <- args[1L]
+} else if (interactive() || .Platform$OS.type == "windows") {
+  message("Select main_analysis_variables.parquet from the variable-construction notebook.")
+  INPUT <- file.choose()
+} else {
+  stop('Provide the input file: Rscript ECRA_Analysis.R "input.parquet"')
+}
+
+INPUT <- normalizePath(path.expand(INPUT), winslash = "/", mustWork = TRUE)
+if (tolower(tools::file_ext(INPUT)) != "parquet" || dir.exists(INPUT)) stop("Select a Parquet file: ",
+  INPUT)
+
+RUN_GC <- TRUE
+GC_M <- 10L
+GC_SEED <- 20261205L
+SEED <- 20261204L
+# A non-positive-definite corrected covariance is not silently repaired.
+ALLOW_NEAR_PD <- FALSE
+
+S <- c("log_degree", "coreness", "log_mean_excess_neighbor_degree")
+R <- c("repeat_intensity", "persistent_tie_share", "long_term_tie_share")
+C <- c("evaluative_language_alignment", "rating_schema_alignment", "rating_calibration_alignment")
+F <- c("structural", "relational", "cognitive")
+MEASURE <- c(S, R, C)
+MOD <- c("platform_recognition", "peer_recognition")
+DV <- c("quantity", "quality")
+CTRL <- "log_tenure"
+RAW <- c("elite_count", "fans", "review_volume", "review_quality", "yelp_tenure")
+
+int_map <- data.frame(int = paste0("int_", rep(F, 2), "_", rep(c("platform", "peer"), each = 3)),
+  sc = rep(F, 2), mod = rep(MOD, each = 3), stringsAsFactors = FALSE)
+INT <- int_map$int
+RHS <- c(F, MOD, INT, CTRL)
+COV_VARS <- c(F, MOD, DV, INT, CTRL)
+
+labels <- c(relational = "Relational social capital", structural = "Structural social capital",
+  cognitive = "Cognitive social capital", platform_recognition = "Platform-driven recognition",
+  peer_recognition = "Peer-driven recognition", log_tenure = "Reviewer tenure",
+  quality = "Perceived review usefulness", quantity = "Review quantity")
+for (i in seq_len(nrow(int_map))) labels[int_map$int[i]] <- paste(labels[int_map$sc[i]], "\u00d7",
+  labels[int_map$mod[i]])
+# Format console output without rounding the underlying analysis objects.
+print_result <- function(x, title) {
+  cat("\n--- ", title, " ---\n", sep = "")
+
+  shown <- x
+  for (nm in names(shown)) {
+    values <- shown[[nm]]
+    if (!is.numeric(values)) next
+
+    if (nm %in% c("p", "pvalue", "baseline_p")) {
+      formatted <- sprintf("%.4f", values)
+      formatted[!is.na(values) & values >= 0 & values < 0.0001] <- "<0.0001"
+    } else if (all(!is.finite(values) | values == trunc(values))) {
+      formatted <- sprintf("%.0f", values)
+    } else {
+      rounded <- round(values, 4)
+      rounded[!is.na(rounded) & rounded == 0] <- 0
+      formatted <- sprintf("%.4f", rounded)
+    }
+    formatted[is.na(values)] <- NA_character_
+    shown[[nm]] <- formatted
+  }
+
+  print(shown, row.names = FALSE, quote = FALSE,
+    max = max(1000L, length(shown) * NROW(shown)))
+}
+
+num <- function(x) {
+  y <- suppressWarnings(as.numeric(as.character(x)))
+  y[!is.finite(y)] <- NA_real_
+  y
+}
+
+log_count <- function(x) {
+  x <- num(x)
+  x[x < 0] <- NA_real_
+  log1p(x)
+}
+
+zscore <- function(x) {
+  s <- sd(x)
+  if (!is.finite(s) || s <= 0) stop("Invalid SD.")
+  (x - mean(x)) / s
+}
+
+star <- function(p) ifelse(is.na(p), "", ifelse(p < .001, "***", ifelse(p < .01, "**", ifelse(p < .05, "*",
+  ""))))
+
+sym <- function(x) (x + t(x)) / 2
+
+matrix_diagnostics <- list()
+check_cov <- function(x, name, require_pd = TRUE) {
+  if (any(!is.finite(x))) stop(name, ": non-finite covariance.")
+  if (max(abs(x - t(x))) > 1e-8 * max(1, max(abs(x)))) stop(name, ": asymmetric covariance.")
+  x <- sym(x)
+  ev <- min(eigen(x, symmetric = TRUE, only.values = TRUE)$values)
+  adjusted <- FALSE
+  adjustment <- 0
+  if (require_pd && ev <= 0) {
+    if (!ALLOW_NEAR_PD) stop(name, ": non-positive-definite covariance (min eigenvalue = ", signif(ev, 6),
+      "). Review before enabling ALLOW_NEAR_PD.")
+    old <- x
+    x <- as.matrix(Matrix::nearPD(x, corr = FALSE, keepDiag = TRUE)$mat)
+    dimnames(x) <- dimnames(old)
+    adjustment <- norm(x - old, type = "F") / max(norm(old, type = "F"), .Machine$double.eps)
+    adjusted <- TRUE
+    warning(name, ": nearPD adjustment applied; relative Frobenius change = ", signif(adjustment, 5))
+  }
+  matrix_diagnostics[[length(matrix_diagnostics) + 1L]] <<- data.frame(matrix = name,
+    min_eigenvalue_before = ev,
+    min_eigenvalue_after = min(eigen(x, symmetric = TRUE, only.values = TRUE)$values), symmetric = TRUE,
+    nearPD_applied = adjusted, relative_adjustment = adjustment)
+  x
+}
+
+# 1. Measurement sample
+required <- c("user_id", MEASURE, RAW)
+df <- as.data.frame(arrow::read_parquet(INPUT, col_select = tidyselect::any_of(required)))
+missing_columns <- setdiff(required, names(df))
+if (length(missing_columns)) stop("Missing columns: ", paste(missing_columns, collapse = ", "))
+if (anyNA(df$user_id) || anyDuplicated(df$user_id)) stop("Invalid or duplicate user_id in main data.")
+
+M <- df[, MEASURE, drop = FALSE]
+M[] <- lapply(M, num)
+measure_ok <- complete.cases(M)
+measure_rows <- which(measure_ok)
+missing_measure <- data.frame(variable = MEASURE, missing = colSums(is.na(M)),
+  missing_share = colMeans(is.na(M)))
+print_result(missing_measure, "measurement missingness")
+
+M <- M[measure_ok,, drop = FALSE]
+M[] <- lapply(M, zscore)
+N_MEASURE <- nrow(M)
+if (N_MEASURE <= length(MEASURE)) stop("Insufficient measurement sample.")
+cat("Input N:", nrow(df), "\nMeasurement N:", N_MEASURE, "\n")
+
+# 2. Target-rotated ESEM
+# Primary loadings are freely targeted; cross-loadings are targeted toward zero.
+model_measure <- paste0('efa("SC")*structural + efa("SC")*relational + efa("SC")*cognitive =~ ',
+  paste(MEASURE, collapse = " + "))
+
+target <- matrix(0, nrow = length(MEASURE), ncol = length(F), dimnames = list(MEASURE, F))
+target[S, "structural"] <- NA_real_
+target[R, "relational"] <- NA_real_
+target[C, "cognitive"] <- NA_real_
+
+set.seed(SEED)
+fit_measure <- lavaan::cfa(model_measure, data = M, estimator = "MLR", std.lv = TRUE, meanstructure = FALSE,
+  rotation = "target", rotation.args = list(target = target, rstarts = 100, row.weights = "none",
+  std.ov = TRUE))
+if (!lavaan::lavInspect(fit_measure, "converged")) stop("ESEM did not converge.")
+if (!lavaan::lavInspect(fit_measure, "post.check")) stop("ESEM post-estimation admissibility check failed.")
+
+N_MEASURE <- lavaan::nobs(fit_measure)
+
+std <- lavaan::lavInspect(fit_measure, "std")
+L0 <- as.matrix(std$lambda)[MEASURE, F, drop = FALSE]
+
+sgn <- c(structural = ifelse(mean(L0[S, "structural"]) < 0, -1, 1), relational = ifelse(mean(L0[R,
+  "relational"]) < 0, -1, 1), cognitive = ifelse(mean(L0[C, "cognitive"]) < 0, -1, 1))
+D <- diag(sgn[F])
+dimnames(D) <- list(F, F)
+L <- L0 %*% D
+rownames(L) <- MEASURE
+colnames(L) <- F
+Theta_std <- diag(as.matrix(std$theta))
+names(Theta_std) <- rownames(std$theta)
+latent_cor <- D %*% as.matrix(lavaan::lavInspect(fit_measure, "cor.lv"))[F, F, drop = FALSE] %*% D
+
+fm <- lavaan::fitMeasures(fit_measure)
+measurement_fit <- data.frame(N = N_MEASURE, CFI = unname(fm["cfi.robust"]), TLI = unname(fm["tli.robust"]),
+  RMSEA = unname(fm["rmsea.robust"]), SRMR = unname(fm["srmr"]))
+print_result(measurement_fit, "measurement fit")
+# CR and AVE reproduce the original primary-loading / ESEM residual-variance definition.
+blocks <- list(relational = R, structural = S, cognitive = C)
+item_labels <- c(repeat_intensity = "Repeat intensity", persistent_tie_share = "Persistent tie share",
+  long_term_tie_share = "Long-term tie share",
+  log_degree = "Degree", coreness = "Coreness", log_mean_excess_neighbor_degree = "Mean excess neighbor degree",
+  evaluative_language_alignment = "Evaluative language alignment", rating_schema_alignment = "Rating schema alignment", rating_calibration_alignment = "Rating calibration alignment")
+
+std_sol <- lavaan::standardizedSolution(fit_measure)
+
+get_se <- function(f, v) {
+  x <- std_sol[std_sol$op == "=~" & std_sol$lhs == f & std_sol$rhs == v, "se"]
+  if (length(x) != 1L) stop("Loading SE not unique: ", f, " / ", v)
+  x
+}
+reliability <- do.call(rbind, lapply(names(blocks), function(f) {
+  v <- blocks[[f]]
+  l <- L[v, f]
+  th <- Theta_std[v]
+  data.frame(factor = f, CR = sum(l) ^ 2 / (sum(l) ^ 2 + sum(th)),
+    AVE = sum(l ^ 2) / (sum(l ^ 2) + sum(th)))
+}))
+T3 <- do.call(rbind, lapply(names(blocks), function(f) {
+  v <- blocks[[f]]
+  rel <- reliability[reliability$factor == f,]
+  data.frame(Construct = rep(unname(labels[f]), length(v)), Item = unname(item_labels[v]),
+    `Standardized factor loading` = unname(L[v, f]), `Standard error` = unname(vapply(v,
+    function(x)get_se(f, x), numeric(1))),
+    `Composite reliability` = c(rel$CR, rep(NA_real_,
+    length(v) - 1L)), `Average variance extracted` = c(rel$AVE, rep(NA_real_,
+    length(v) - 1L)), check.names = FALSE, row.names = NULL)
+}))
+print_result(T3, "Table 3 measurement model")
+print_result(reliability, "measurement reliability")
+print_result(data.frame(indicator = rownames(L), L, check.names = FALSE),
+  "Appendix full ESEM loading matrix")
+print_result(data.frame(factor = rownames(latent_cor), latent_cor, check.names = FALSE),
+  "measurement latent correlations")
+
+# 3. Regression factor scores and Croon adjustment
+# Column-vector notation: fhat = W y, A = W Lambda, f_tilde = A^{-1} fhat
+# Omega = A^{-1} W Theta W' (A^{-1})'. Do not symmetrize A or its inverse.
+FS0 <- lavaan::lavPredict(fit_measure, method = "regression", fsm = TRUE)
+
+W0 <- attr(FS0, "fsm")
+attr(FS0, "fsm") <- NULL
+if (is.list(W0)) W0 <- W0[[1L]]
+FS0 <- as.matrix(FS0)
+W0 <- as.matrix(W0)
+if (!all(F %in% colnames(FS0))) stop("Unexpected factor-score names.")
+if (all(F %in% rownames(W0)) && all(MEASURE %in% colnames(W0))) {
+  W <- W0[F, MEASURE, drop = FALSE]
+} else if (all(F %in% colnames(W0)) && all(MEASURE %in% rownames(W0))) {
+  W <- t(W0[MEASURE, F, drop = FALSE])
+} else stop("Cannot align factor score coefficient matrix.")
+
+ests <- lavaan::lavInspect(fit_measure, "est")
+Lambda <- as.matrix(ests$lambda)[MEASURE, F, drop = FALSE]
+Theta <- as.matrix(ests$theta)[MEASURE, MEASURE, drop = FALSE]
+
+A <- W %*% Lambda
+if (rcond(A) < 1e-10) stop("Ill-conditioned factor score transformation.")
+Ainv <- solve(A)
+
+Omega <- sym(Ainv %*% W %*% Theta %*% t(W) %*% t(Ainv))
+Omega <- sym(D %*% Omega %*% D)
+dimnames(Omega) <- list(F, F)
+
+FS <- FS0[, F, drop = FALSE] %*% t(Ainv) %*% D
+colnames(FS) <- F
+if (nrow(FS) != length(measure_rows)) stop("Factor score / measurement sample mismatch.")
+if (max(abs(Ainv %*% A - diag(length(F)))) > 1e-8) stop("Factor score transformation failed.")
+print_result(data.frame(factor = F, Omega, check.names = FALSE), "Croon score error covariance")
+rm(M, FS0, W0)
+invisible(gc())
+
+# 4. Structural sample and descriptive statistics
+work <- data.frame(user_id = df$user_id[measure_rows], FS,
+  elite_count = num(df$elite_count[measure_rows]), fans = num(df$fans[measure_rows]),
+  quantity = log_count(df$review_volume[measure_rows]), quality = num(df$review_quality[measure_rows]),
+  log_tenure = log_count(df$yelp_tenure[measure_rows]), check.names = FALSE)
+
+work$platform_recognition <- log_count(work$elite_count)
+work$peer_recognition <- log_count(work$fans)
+
+needed <- c(F, DV, MOD, CTRL)
+struct_ok <- complete.cases(work[, needed, drop = FALSE])
+print_result(data.frame(variable = needed, missing = colSums(is.na(work[, needed, drop = FALSE]))),
+  "structural missingness")
+
+raw_cc <- work[struct_ok,, drop = FALSE]
+N <- nrow(raw_cc)
+if (N <= length(RHS) + length(DV)) stop("Insufficient structural sample.")
+
+samples <- data.frame(stage = c("Input reviewers", "Measurement model", "Structural model"), N = c(nrow(df),
+  N_MEASURE, N), excluded_at_stage = c(0, nrow(df) - N_MEASURE, N_MEASURE - N))
+print_result(samples, "sample sizes")
+
+T2vars <- c("relational", "structural", "cognitive", CTRL, MOD, "quality", "quantity")
+D2 <- raw_cc[, T2vars, drop = FALSE]
+cor2 <- cor(D2)
+
+T2 <- data.frame(No = paste0("(", seq_along(T2vars), ")"), Variable = unname(labels[T2vars]),
+  Mean = colMeans(D2), SD = vapply(D2, sd, numeric(1)), N = N, check.names = FALSE)
+for (j in seq_along(T2vars)) {
+  vals <- rep("", length(T2vars))
+  vals[j] <- "1.000"
+  if (j < length(T2vars)) for (i in seq.int(j + 1L, length(T2vars))) {
+    r <- cor2[i, j]
+    p <- if (abs(r) >= 1) 0 else 2 * pt(-abs(r) * sqrt((N - 2) / (1 - r ^ 2)), df = N - 2)
+    vals[i] <- paste0(sprintf("%.4f", r), star(p))
+  }
+  T2[[paste0("(", j, ")")]] <- vals
+}
+print_result(T2, "Table 2 descriptive statistics correlations")
+
+scale_vars <- c(DV, MOD, CTRL)
+centers <- vapply(raw_cc[, scale_vars, drop = FALSE], mean, numeric(1))
+scales <- vapply(raw_cc[, scale_vars, drop = FALSE], sd, numeric(1))
+print_result(data.frame(variable = scale_vars, mean = centers, SD = scales), "structural standardization")
+
+dat <- raw_cc[, needed, drop = FALSE]
+for (v in scale_vars) dat[[v]] <- zscore(dat[[v]])
+for (v in F) dat[[v]] <- dat[[v]] - mean(dat[[v]])
+for (i in seq_len(nrow(int_map))) dat[[int_map$int[i]]] <- dat[[int_map$sc[i]]] * dat[[int_map$mod[i]]]
+rm(work, FS, D2)
+invisible(gc())
+
+# 5. Croon correction and residual centering
+# The interaction adjustment assumes additive score error, independent of the moderators and true factors/outcomes, with constant Omega; moderators are centered.
+# Cov(error_a*M_j,error_b*M_k) = Omega_ab * Cov(M_j,M_k)
+correct_cov <- function(Sraw, name) {
+  Sc <- Sraw
+  Sc[F, F] <- Sc[F, F] - Omega
+  for (a in seq_len(nrow(int_map))) for (b in seq_len(nrow(int_map))) {
+    ia <- int_map$int[a]
+    ib <- int_map$int[b]
+    Sc[ia, ib] <- Sc[ia, ib] - Omega[int_map$sc[a], int_map$sc[b]] * Sraw[int_map$mod[a], int_map$mod[b]]
+  }
+  check_cov(sym(Sc), name)
+}
+# For each interaction Z and its constituent X and M, a = Sigma_XX^{-1} Sigma_XZ
+# Sigma_RC = T Sigma_Croon T'. This updates variances and every cross-covariance.
+residualize_cov <- function(Sc, map, name) {
+  T <- diag(nrow(Sc))
+  dimnames(T) <- dimnames(Sc)
+  A_rc <- vector("list", nrow(map))
+  for (i in seq_len(nrow(map))) {
+    z <- map$int[i]
+    x <- c(map$sc[i], map$mod[i])
+    x <- x[!is.na(x) & nzchar(x)]
+    b <- solve(Sc[x, x, drop = FALSE], Sc[x, z, drop = FALSE])
+    b <- setNames(as.numeric(b), x)
+    T[z, x] <- - b
+    A_rc[[i]] <- data.frame(term = z, constituent = x, coefficient = as.numeric(b))
+  }
+  Src <- check_cov(T %*% Sc %*% t(T), name)
+  rc <- do.call(rbind, A_rc)
+  residual_cov <- mapply(function(z, x) Src[z, x], rc$term, rc$constituent)
+  if (max(abs(residual_cov)) > 1e-7 * max(1,
+    max(abs(Src))) && !ALLOW_NEAR_PD) stop("Residual-centering orthogonality check failed.")
+  list(cov = Src, T = T, coefficients = rc)
+}
+
+S_raw <- check_cov(cov(dat[, COV_VARS, drop = FALSE]), "Raw score covariance")
+S_precenter <- correct_cov(S_raw, "Croon-corrected covariance")
+rc <- residualize_cov(S_precenter, int_map, "Residual-centered corrected covariance")
+S_final <- rc$cov
+
+print_result(rc$coefficients, "residual centering coefficients")
+for (nm in c("S_raw", "S_precenter", "S_final")) {
+  X <- get(nm)
+  print_result(data.frame(variable = rownames(X), X, check.names = FALSE), nm)
+}
+print_result(data.frame(factor = F, raw_variance = diag(S_raw)[F],
+  corrected_variance = diag(S_precenter)[F], difference = diag(S_precenter)[F] - diag(S_raw)[F]),
+  "Appendix Croon variance adjustment")
+
+# 6. Structural model and diagnostics
+# Ordinary ML is fitted to the corrected covariance. Reported model-based SEs condition on the estimated first-stage correction; they are not two-stage
+fit_paths <- function(Sigma, rhs) {
+  used <- c(DV, rhs)
+  model <- paste(paste0(DV, " ~ ", paste(rhs, collapse = " + ")), collapse = "\n")
+  fit <- lavaan::sem(model, sample.cov = Sigma[used, used, drop = FALSE], sample.nobs = N,
+    meanstructure = FALSE, fixed.x = FALSE, estimator = "ML")
+  if (!lavaan::lavInspect(fit, "converged") || !lavaan::lavInspect(fit,
+    "post.check")) stop("Structural model failed convergence/admissibility.")
+  fit
+}
+
+fit_main <- fit_paths(S_final, RHS)
+
+reg <- lavaan::parameterEstimates(fit_main, standardized = TRUE)
+reg <- reg[reg$op == "~", c("lhs", "rhs", "est", "se", "z", "pvalue", "std.all")]
+reg$CI_low <- reg$est - qnorm(.975) * reg$se
+reg$CI_high <- reg$est + qnorm(.975) * reg$se
+reg$sig <- star(reg$pvalue)
+print_result(reg, "main coefficients")
+
+actual_cov <- lavaan::lavInspect(fit_main, "sampstat")$cov
+vif <- function(Sigma, vars) {
+  data.frame(variable = vars, VIF = vapply(vars, function(v) {
+    other <- setdiff(vars, v)
+    sx <- Sigma[other, v, drop = FALSE]
+    r2 <- as.numeric(t(sx) %*% solve(Sigma[other, other, drop = FALSE], sx) / Sigma[v, v])
+    1 / (1 - r2)
+    }, numeric(1)))
+}
+
+VIF <- vif(actual_cov, RHS)
+print_result(VIF, "Table 4 VIF diagnostics")
+
+B_check <- solve(S_final[RHS, RHS, drop = FALSE], S_final[RHS, DV, drop = FALSE])
+for (dv in DV) {
+  rr <- reg[reg$lhs == dv,]
+  bb <- setNames(rr$est, rr$rhs)[RHS]
+  if (max(abs(bb - B_check[RHS,
+    dv])) > 1e-5) stop("SEM coefficients differ from corrected covariance regression: ", dv)
+}
+
+R2 <- lavaan::lavInspect(fit_main, "r2")
+order4 <- c("relational", "structural", "cognitive", MOD, INT[c(2, 1, 3, 5, 4, 6)], CTRL)
+
+get_rows <- function(dv) {
+  r <- reg[reg$lhs == dv,]
+  r[match(order4, r$rhs),, drop = FALSE]
+}
+
+q <- get_rows("quantity")
+u <- get_rows("quality")
+fmtB <- function(r) paste0(sprintf("%.4f", r$est), r$sig)
+fmtCI <- function(r) sprintf("[%.4f, %.4f]", r$CI_low, r$CI_high)
+
+T4 <- data.frame(Predictor = unname(labels[order4]), `Quantity B` = fmtB(q), `Quantity SE` = sprintf("%.4f",
+  q$se), `Quantity 95% CI` = fmtCI(q), `Quantity Std. beta` = sprintf("%.4f", q$std.all),
+  `Usefulness B` = fmtB(u), `Usefulness SE` = sprintf("%.4f",
+  u$se), `Usefulness 95% CI` = fmtCI(u), `Usefulness Std. beta` = sprintf("%.4f",
+  u$std.all), VIF = sprintf("%.4f", VIF$VIF[match(order4, VIF$variable)]), check.names = FALSE)
+T4 <- rbind(T4, setNames(data.frame("N", as.character(N), "", "", "", as.character(N), "", "", "", "",
+  check.names = FALSE), names(T4)),
+  setNames(data.frame("R2", sprintf("%.4f", R2["quantity"]), "", "", "", sprintf("%.4f",
+  R2["quality"]), "", "", "", "", check.names = FALSE), names(T4)))
+print_result(T4, "Table 4 structural model results")
+
+disc <- c(F, MOD)
+Dcor <- cov2cor(S_precenter[disc, disc, drop = FALSE])
+print_result(data.frame(variable = disc, Dcor, VIF = vif(S_precenter, disc)$VIF, check.names = FALSE),
+  "Appendix SC recognition correlations VIF")
+recognition_diag <- do.call(rbind, lapply(MOD, function(v) {
+  count <- if (v == MOD[1L]) raw_cc$elite_count else raw_cc$fans
+  z <- dat[[v]]
+  data.frame(variable = labels[v], N = N, zero_share = mean(count == 0),
+    unique_values = length(unique(count)), skewness = mean(z ^ 3), excess_kurtosis = mean(z ^ 4) - 3)
+}))
+print_result(recognition_diag, "Appendix recognition distribution")
+
+# 7. Reference-level coefficients and conditional effects
+# beta_raw = T' beta_RC. For covariance of beta: V_raw = T' V_RC T
+# In particular, slope at P=F=0 is not generally the reported RC main effect.
+get_reg_rows <- function(fit, dv, rhs) {
+  pt <- lavaan::parTable(fit)
+  sub <- pt[pt$op == "~" & pt$lhs == dv,, drop = FALSE]
+  if (anyDuplicated(sub$rhs)) stop("Non-unique regression terms.")
+  ix <- match(rhs, sub$rhs)
+  if (anyNA(ix)) stop("Missing regression terms: ", dv)
+  sub <- sub[ix,, drop = FALSE]
+  if (any(sub$free <= 0L) || anyDuplicated(sub$free)) stop("Expected distinct free regression coefficients.")
+  sub
+}
+get_beta <- function(fit, dv, rhs) {
+  pt <- get_reg_rows(fit, dv, rhs)
+  setNames(as.numeric(pt$est), rhs)
+}
+get_vcov <- function(fit, dv, rhs) {
+  pt <- get_reg_rows(fit, dv, rhs)
+  V_all <- as.matrix(lavaan::lavInspect(fit, "vcov"))
+  if (max(pt$free) > nrow(V_all)) stop("Free parameter / covariance index mismatch.")
+  V <- V_all[pt$free, pt$free, drop = FALSE]
+  if (max(abs(sqrt(diag(V)) - pt$se)) > 1e-7 * max(1,
+    max(abs(pt$se)))) stop("Regression SE / covariance index mismatch.")
+  dimnames(V) <- list(rhs, rhs)
+  V
+}
+backtransform <- function(fit, T, rhs, dv) {
+  Tr <- T[rhs, rhs, drop = FALSE]
+  b <- get_beta(fit, dv, rhs)
+  V <- get_vcov(fit, dv, rhs)
+  list(b = setNames(as.numeric(t(Tr) %*% b), rhs), V = sym(t(Tr) %*% V %*% Tr))
+}
+
+raw_model <- setNames(lapply(DV, function(dv) backtransform(fit_main, rc$T, RHS, dv)), DV)
+lin_contrast <- function(b, V, g) {
+  g <- g[names(b)]
+  est <- sum(g * b)
+  var <- as.numeric(t(g) %*% V %*% g)
+  if (!is.finite(var) || var < - 1e-12) stop("Invalid contrast variance.")
+  se <- sqrt(max(0, var))
+  z <- if (se > 0) est / se else NA_real_
+  c(estimate = est, SE = se, z = z, p = 2 * pnorm(-abs(z)), CI_low = est - qnorm(.975) * se,
+    CI_high = est + qnorm(.975) * se)
+}
+reference <- do.call(rbind, lapply(DV, function(dv) do.call(rbind, lapply(c(F, MOD, CTRL), function(v) {
+  b <- raw_model[[dv]]$b
+  g <- setNames(rep(0, length(b)), names(b))
+  g[v] <- 1
+  data.frame(DV = dv, predictor = v, as.list(lin_contrast(b, raw_model[[dv]]$V, g)))
+}))))
+print_result(reference, "reference level effects at centered zero")
+# Use observed recognition counts, not the impossible -1 SD of the zero-heavy variables.
+# Low = no recognition; high = one elite year / median positive fan count.
+positive_levels <- function(x, kind) {
+  p <- x[is.finite(x) & x > 0]
+  if (!length(p)) stop("No positive recognition values.")
+  # Empirical quantiles (type 1) ensure the selected count is actually observed.
+  mid <- if (kind == "platform" && any(p == 1)) 1 else as.numeric(quantile(p, .5, type = 1, names = FALSE))
+  high <- as.numeric(quantile(p, .9, type = 1, names = FALSE))
+  unique(data.frame(level = c("Zero", "Positive reference", "Positive P90"), count = c(0, mid, high)))
+}
+
+levels_P <- positive_levels(raw_cc$elite_count, "platform")
+levels_F <- positive_levels(raw_cc$fans, "peer")
+levels_P$z <- (log1p(levels_P$count) - centers[MOD[1L]]) / scales[MOD[1L]]
+levels_F$z <- (log1p(levels_F$count) - centers[MOD[2L]]) / scales[MOD[2L]]
+print_result(levels_P, "platform levels")
+print_result(levels_F, "peer levels")
+slope_gradient <- function(rhs, sc, p, f) {
+  g <- setNames(rep(0, length(rhs)), rhs)
+  g[sc] <- 1
+  g[paste0("int_", sc, "_platform")] <- p
+  g[paste0("int_", sc, "_peer")] <- f
+  g
+}
+conditional_table <- function(models, rhs) {
+  grid <- expand.grid(DV = DV, SC = F, i = seq_len(nrow(levels_P)), j = seq_len(nrow(levels_F)),
+    stringsAsFactors = FALSE)
+  do.call(rbind, lapply(seq_len(nrow(grid)), function(k) {
+    r <- grid[k,]
+    p <- levels_P[r$i,]
+    f <- levels_F[r$j,]
+    mo <- models[[r$DV]]
+    g <- slope_gradient(rhs, r$SC, p$z, f$z)
+    data.frame(DV = r$DV, SC = r$SC, Elite_count = p$count, Fan_count = f$count, Platform_z = p$z,
+      Peer_z = f$z, as.list(lin_contrast(mo$b, mo$V, g)))
+  }))
+}
+
+print_result(conditional_table(raw_model, RHS), "main conditional effects")
+
+# 8. Gaussian-copula sensitivity
+if (RUN_GC) {
+  cop_names <- c("cop_platform", "cop_peer")
+  rhs_gc <- c(RHS, cop_names)
+  discrete_score <- function(x) {
+    n <- length(x)
+    lo <- (rank(x, ties.method = "min") - 1) / n
+    hi <- rank(x, ties.method = "max") / n
+    qnorm(pmin(pmax(lo + runif(n) * (hi - lo), .5 / n), 1 - .5 / n))
+  }
+
+  map_gc <- rbind(int_map, data.frame(int = cop_names, sc = MOD, mod = NA_character_))
+  fits <- vector("list", GC_M)
+  for (m in seq_len(GC_M)) {
+    set.seed(GC_SEED + m - 1L)
+    tmp <- cbind(dat[, COV_VARS, drop = FALSE], cop_platform = discrete_score(raw_cc$elite_count),
+      cop_peer = discrete_score(raw_cc$fans))
+    Sc <- correct_cov(cov(tmp), paste0("GC ", m, " corrected covariance"))
+    rcm <- residualize_cov(Sc, map_gc, paste0("GC ", m, " residual-centered covariance"))
+    fit <- fit_paths(rcm$cov, rhs_gc)
+    pe <- lavaan::parameterEstimates(fit, standardized = TRUE)
+    fits[[m]] <- setNames(lapply(DV, function(dv) {
+      r <- pe[pe$op == "~" & pe$lhs == dv,]
+      std <- setNames(r$std.all, r$rhs)[rhs_gc]
+      list(rc = list(b = get_beta(fit, dv, rhs_gc), V = get_vcov(fit, dv, rhs_gc)), raw = backtransform(fit,
+        rcm$T, rhs_gc, dv), std = std)
+      }), DV)
+    rm(tmp, fit)
+    invisible(gc())
+  }
+  pool <- function(models) {
+    B <- do.call(cbind, lapply(models, `[[`, "b"))
+    U <- Reduce(`+`, lapply(models, `[[`, "V")) / length(models)
+    between <- if (length(models) > 1) cov(t(B)) else U * 0
+    list(b = rowMeans(B), V = sym(U + (1 + 1 / length(models)) * between), seed_SD = apply(B, 1, sd))
+  }
+
+  pooled_rc <- setNames(lapply(DV, function(dv) pool(lapply(fits, function(x)x[[dv]]$rc))), DV)
+  pooled_raw <- setNames(lapply(DV, function(dv) pool(lapply(fits, function(x)x[[dv]]$raw))), DV)
+  GCtab <- do.call(rbind, lapply(DV, function(dv) {
+    mo <- pooled_rc[[dv]]
+    se <- sqrt(diag(mo$V))
+    z <- mo$b / se
+    p <- 2 * pnorm(-abs(z))
+    std <- rowMeans(do.call(cbind, lapply(fits, function(x)x[[dv]]$std)))
+    data.frame(DV = dv, predictor = rhs_gc, estimate = mo$b, SE = se, z = z, p = p,
+      CI_low = mo$b - 1.96 * se, CI_high = mo$b + 1.96 * se, standardized = std,
+      randomization_SD = mo$seed_SD, sig = star(p))
+  }))
+
+  print_result(GCtab, "GC coefficients")
+  print_result(conditional_table(pooled_raw, rhs_gc), "GC conditional effects")
+
+  baseline <- reg[reg$rhs %in% INT, c("lhs", "rhs", "est", "std.all", "pvalue")]
+  names(baseline) <- c("DV", "predictor", "baseline_B", "baseline_std", "baseline_p")
+  comp <- merge(baseline, GCtab[GCtab$predictor %in% INT, c("DV", "predictor", "estimate", "standardized",
+    "p", "randomization_SD")], by = c("DV", "predictor"))
+  comp$delta_std <- comp$standardized - comp$baseline_std
+  print_result(comp, "Appendix discrete GC sensitivity")
+}
+
+# 9. Reproducibility information
+print_result(do.call(rbind, matrix_diagnostics), "Appendix covariance diagnostics")
+cat("\nInput:", basename(INPUT), "\nMeasurement N:", N_MEASURE,
+  "\nStructural N:", N, "\nGaussian-copula sensitivity:", RUN_GC, "\n")
+cat("SEs are model-based ML, conditional on the corrected covariance and estimated transformation.\n")
+print(sessionInfo())
